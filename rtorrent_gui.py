@@ -52,6 +52,10 @@ from PyQt6.QtGui import QIcon, QAction
 
 import copy
 import uuid
+import ipaddress
+import urllib.request
+import urllib.error
+from urllib.parse import quote
 
 # Password auth stores the secret in the OS keychain via the `keyring`
 # package when it's available (pip install keyring / apt install
@@ -1135,9 +1139,51 @@ class TorrentFilterProxy(QSortFilterProxyModel):
 # --------------------------------------------------------------------------
 
 TRACKER_COLUMNS = ["URL", "Type", "Enabled", "Seeders", "Leechers"]
-PEER_COLUMNS = ["Address", "Client", "Down Speed", "Up Speed", "Progress", "Encrypted"]
+PEER_COLUMNS = ["Address", "City", "Country", "Client", "Down Speed", "Up Speed", "Progress", "Encrypted"]
 
 TRACKER_TYPES = {0: "-", 1: "HTTP", 2: "UDP", 3: "DHT"}
+
+
+class PeerGeoLookupWorker(QThread):
+    """Looks up public peer IPs using the HTTPS ipwho.is service.
+
+    Results are kept in the dialog's in-memory cache, so an address is only
+    looked up once per dialog session rather than on every refresh.
+    """
+    result_ready = pyqtSignal(dict)
+
+    def __init__(self, addresses):
+        super().__init__()
+        self.addresses = list(addresses)
+
+    def run(self):
+        results = {}
+        for address in self.addresses:
+            if self.isInterruptionRequested():
+                break
+            try:
+                ip = ipaddress.ip_address(address.strip().strip("[]"))
+                if not ip.is_global:
+                    results[address] = {"city": "—", "country": "Private / local IP"}
+                    continue
+                url = "https://ipwho.is/" + quote(str(ip), safe="")
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": "rtorrent-qt-gui/1.0"}
+                )
+                with urllib.request.urlopen(request, timeout=4) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                if data.get("success"):
+                    results[address] = {
+                        "city": data.get("city") or "Unknown",
+                        "country": data.get("country") or "Unknown",
+                    }
+                else:
+                    results[address] = {"city": "Unknown", "country": "Unknown"}
+            except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError):
+                results[address] = {"city": "Unknown", "country": "Unknown"}
+            except Exception:
+                results[address] = {"city": "Unknown", "country": "Unknown"}
+        self.result_ready.emit(results)
 
 
 class TrackerPeerDialog(QDialog):
@@ -1151,6 +1197,8 @@ class TrackerPeerDialog(QDialog):
         self.rpc = rpc
         self.torrent_hash = torrent_hash
         self.worker = None
+        self.geo_worker = None
+        self.geo_cache = {}
 
         layout = QVBoxLayout(self)
 
@@ -1165,7 +1213,14 @@ class TrackerPeerDialog(QDialog):
         layout.addWidget(QLabel("<b>Peers</b>"))
         self.peer_table = QTableWidget(0, len(PEER_COLUMNS))
         self.peer_table.setHorizontalHeaderLabels(PEER_COLUMNS)
-        self.peer_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        peer_header = self.peer_table.horizontalHeader()
+        # Let the user resize columns by dragging the dividers between headers,
+        # and rearrange their order by dragging the header labels.
+        peer_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        peer_header.setSectionsMovable(True)
+        peer_header.setStretchLastSection(False)
+        peer_header.setMinimumSectionSize(45)
+        self.peer_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.peer_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.peer_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         layout.addWidget(self.peer_table, 2)
@@ -1203,14 +1258,43 @@ class TrackerPeerDialog(QDialog):
             self.tracker_table.setItem(row, 4, QTableWidgetItem(str(t["leechers"])))
 
         self.peer_table.setRowCount(len(peers))
+        addresses_to_lookup = set()
         for row, p in enumerate(peers):
-            address = f"{p['address']}:{p['port']}"
+            ip_address = str(p["address"]).strip().strip("[]")
+            address = f"{ip_address}:{p['port']}"
             self.peer_table.setItem(row, 0, QTableWidgetItem(address))
-            self.peer_table.setItem(row, 1, QTableWidgetItem(p["client"]))
-            self.peer_table.setItem(row, 2, QTableWidgetItem(human_speed(p["down_rate"])))
-            self.peer_table.setItem(row, 3, QTableWidgetItem(human_speed(p["up_rate"])))
-            self.peer_table.setItem(row, 4, QTableWidgetItem(f"{p['completed_percent']}%"))
-            self.peer_table.setItem(row, 5, QTableWidgetItem("Yes" if p["is_encrypted"] else "No"))
+            geo = self.geo_cache.get(ip_address)
+            city = geo["city"] if geo else "Looking up…"
+            country = geo["country"] if geo else "Looking up…"
+            self.peer_table.setItem(row, 1, QTableWidgetItem(city))
+            self.peer_table.setItem(row, 2, QTableWidgetItem(country))
+            self.peer_table.setItem(row, 3, QTableWidgetItem(p["client"]))
+            self.peer_table.setItem(row, 4, QTableWidgetItem(human_speed(p["down_rate"])))
+            self.peer_table.setItem(row, 5, QTableWidgetItem(human_speed(p["up_rate"])))
+            self.peer_table.setItem(row, 6, QTableWidgetItem(f"{p['completed_percent']}%"))
+            self.peer_table.setItem(row, 7, QTableWidgetItem("Yes" if p["is_encrypted"] else "No"))
+            if not geo:
+                addresses_to_lookup.add(ip_address)
+
+        # GeoIP lookups run in a worker thread and never block the GUI.
+        if addresses_to_lookup and (self.geo_worker is None or not self.geo_worker.isRunning()):
+            self.geo_worker = PeerGeoLookupWorker(sorted(addresses_to_lookup))
+            self.geo_worker.result_ready.connect(self.on_geo_result)
+            self.geo_worker.start()
+
+    def on_geo_result(self, results):
+        self.geo_cache.update(results)
+        for row in range(self.peer_table.rowCount()):
+            item = self.peer_table.item(row, 0)
+            if not item:
+                continue
+            # The address cell contains IP:port. rsplit handles IPv4 and
+            # unbracketed IPv6 addresses without confusing embedded colons.
+            ip_address = item.text().rsplit(":", 1)[0].strip("[]")
+            geo = self.geo_cache.get(ip_address)
+            if geo:
+                self.peer_table.setItem(row, 1, QTableWidgetItem(geo["city"]))
+                self.peer_table.setItem(row, 2, QTableWidgetItem(geo["country"]))
 
     def on_error(self, msg):
         self.status_label.setText(f"Refresh failed: {msg}")
@@ -1221,16 +1305,22 @@ class TrackerPeerDialog(QDialog):
             return
         super().keyPressEvent(event)
 
-    def closeEvent(self, event):
+    def _stop_workers(self):
         self.timer.stop()
+        if self.geo_worker is not None and self.geo_worker.isRunning():
+            self.geo_worker.requestInterruption()
+            self.geo_worker.wait(4500)
+
+    def closeEvent(self, event):
+        self._stop_workers()
         event.accept()
 
     def accept(self):
-        self.timer.stop()
+        self._stop_workers()
         super().accept()
 
     def reject(self):
-        self.timer.stop()
+        self._stop_workers()
         super().reject()
 
 
