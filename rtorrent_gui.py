@@ -36,7 +36,7 @@ import subprocess
 import urllib.error
 import urllib.request
 import xmlrpc.client as xmlrpclib
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -1576,9 +1576,12 @@ class RemoteConfigClient:
                 or f"Could not read {remote_path} on the server."
             )
         try:
-            return json.loads(result.stdout.decode("utf-8"))
-        except json.JSONDecodeError as e:
+            cfg = json.loads(result.stdout.decode("utf-8"))
+        except ValueError as e:  # bad JSON or bad UTF-8
             raise RemoteConfigError(f"Malformed config JSON on server: {e}")
+        if not isinstance(cfg, dict):
+            raise RemoteConfigError("Malformed config on server: expected a JSON object.")
+        return cfg
 
     def put_config(self, remote_path, cfg_dict):
         if not remote_path:
@@ -1608,6 +1611,30 @@ class RemoteConfigClient:
         except json.JSONDecodeError:
             return []
         return list(entries[-limit:][::-1])
+
+    def get_status(self, config_path):
+        """The daemon's status.json, next to its config; {} if unavailable."""
+        if not config_path:
+            return {}
+        try:
+            result = self._run(f"cat -- {_quote_remote_path(self._sibling(config_path, 'status.json'))}")
+            status = json.loads(result.stdout.decode("utf-8"))
+        except (RemoteConfigError, ValueError):
+            return {}
+        return status if isinstance(status, dict) else {}
+
+    def request_poll(self, config_path):
+        """Tells the daemon to check all feeds now."""
+        result = self._run(f"touch -- {_quote_remote_path(self._sibling(config_path, 'poll-now'))}")
+        if result.returncode != 0:
+            raise RemoteConfigError(
+                result.stderr.decode("utf-8", "replace").strip() or "Could not contact the server."
+            )
+
+    @staticmethod
+    def _sibling(remote_path, name):
+        folder, sep, _file = remote_path.rpartition("/")
+        return folder + sep + name
 
     def _write_json(self, remote_path, obj):
         if not remote_path:
@@ -1641,10 +1668,11 @@ DEFAULT_FILTER = {
 DEFAULT_IRC_SOURCE = {
     "id": "", "enabled": True, "name": "New IRC source", "server": "", "port": 6697,
     "tls": True, "tls_verify": True, "nick": "", "server_password": "", "nickserv_password": "",
-    "channels": [], "invite_command": "", "line_regex": "", "filters": [],
+    "channels": [], "invite_command": "", "line_regex": "", "use_global_filters": True, "filters": [],
 }
 DEFAULT_RSS_SOURCE = {
-    "id": "", "enabled": True, "name": "New RSS feed", "url": "", "poll_interval_sec": 300, "filters": [],
+    "id": "", "enabled": True, "name": "New RSS feed", "url": "", "poll_interval_sec": 300,
+    "use_global_filters": True, "filters": [],
 }
 
 
@@ -1659,8 +1687,10 @@ def _list_to_csv(items):
 def _keyword_present(lname: str, keyword: str) -> bool:
     """Same token-boundary matcher as rtorrent_autograb.py's: a keyword only
     counts as present if it isn't glued to other letters/digits on either
-    side, so e.g. excluding "ts" (telesync) doesn't also reject "YTS"."""
-    pattern = r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])"
+    side, so e.g. excluding "ts" (telesync) doesn't also reject "YTS".
+    Spaces in a phrase match any separators ("Breaking.Bad")."""
+    phrase = r"[\s._-]+".join(re.escape(word) for word in keyword.split())
+    pattern = r"(?<![a-z0-9])" + phrase + r"(?![a-z0-9])"
     try:
         return re.search(pattern, lname) is not None
     except re.error:
@@ -1832,9 +1862,9 @@ class FilterEditorDialog(QDialog):
         layout.addWidget(QLabel("<b>Test</b> (checked locally, doesn't touch the server)"))
         layout.addLayout(test_row)
         layout.addWidget(self._hint(
-            "Leave size at \u201cSize unknown\u201d to skip the min/max size check (like IRC "
-            "announcements, which rarely carry a size) — set it to test against your Min/Max "
-            "size fields the way an RSS item with a known size would be checked."
+            "Leave size at \u201cSize unknown\u201d to skip the min/max size check. The server "
+            "reads the real size from the .torrent file before adding it; only magnet links "
+            "can have an unknown size."
         ))
         layout.addWidget(self.test_result_label)
         layout.addWidget(buttons)
@@ -1868,15 +1898,16 @@ class FilterEditorDialog(QDialog):
 
 
 class FilterListWidget(QWidget):
-    """Reusable "list of filters" editor embedded in both the IRC and RSS
-    source dialogs: Add / Edit / Remove buttons next to a QListWidget."""
+    """Reusable "list of filters" editor embedded in the IRC and RSS source
+    dialogs and the Global Filters tab: Add / Edit / Remove buttons next to a
+    QListWidget."""
+
+    changed = pyqtSignal()  # the user added, edited or removed a filter
 
     def __init__(self, parent, filters):
         super().__init__(parent)
-        self.filters = [dict(DEFAULT_FILTER, **f) for f in (filters or [])]
-
         self.list_widget = QListWidget()
-        self._refresh_list()
+        self.set_filters(filters)
 
         add_btn = QPushButton("Add...")
         add_btn.clicked.connect(self.add_filter)
@@ -1897,6 +1928,10 @@ class FilterListWidget(QWidget):
         btn_col_w.setLayout(btn_col)
         row.addWidget(btn_col_w)
 
+    def set_filters(self, filters):
+        self.filters = [dict(DEFAULT_FILTER, **f) for f in (filters or [])]
+        self._refresh_list()
+
     def _refresh_list(self):
         self.list_widget.clear()
         for f in self.filters:
@@ -1912,6 +1947,7 @@ class FilterListWidget(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.filters.append(dlg.get_filter())
             self._refresh_list()
+            self.changed.emit()
 
     def edit_filter(self):
         row = self.list_widget.currentRow()
@@ -1921,6 +1957,7 @@ class FilterListWidget(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.filters[row] = dlg.get_filter()
             self._refresh_list()
+            self.changed.emit()
 
     def remove_filter(self):
         row = self.list_widget.currentRow()
@@ -1928,6 +1965,7 @@ class FilterListWidget(QWidget):
             return
         del self.filters[row]
         self._refresh_list()
+        self.changed.emit()
 
 
 class IrcSourceDialog(QDialog):
@@ -1978,6 +2016,12 @@ class IrcSourceDialog(QDialog):
         form.addRow("Line regex:", self.line_regex_edit)
 
         self.filter_list = FilterListWidget(self, s["filters"])
+        self.global_filters_check = QCheckBox("Also use the global filters")
+        self.global_filters_check.setToolTip(
+            "Off: only the filters above apply. With none above either, this "
+            "source grabs everything it sees."
+        )
+        self.global_filters_check.setChecked(bool(s["use_global_filters"]))
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -1987,6 +2031,7 @@ class IrcSourceDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(QLabel("<b>Filters</b> (a release is grabbed if it matches any one of these)"))
         layout.addWidget(self.filter_list)
+        layout.addWidget(self.global_filters_check)
         layout.addWidget(buttons)
 
     def get_source(self):
@@ -2004,6 +2049,7 @@ class IrcSourceDialog(QDialog):
             "channels": _csv_to_list(self.channels_edit.text()),
             "invite_command": self.invite_edit.text().strip(),
             "line_regex": self.line_regex_edit.text().strip(),
+            "use_global_filters": self.global_filters_check.isChecked(),
             "filters": self.filter_list.filters,
         }
 
@@ -2021,7 +2067,7 @@ class RssSourceDialog(QDialog):
         self.enabled_check.setChecked(bool(s["enabled"]))
         self.name_edit = QLineEdit(s["name"])
         self.url_edit = QLineEdit(s["url"])
-        self.url_edit.setPlaceholderText("https://example.com/rss?key=...")
+        self.url_edit.setPlaceholderText("RSS feed, or any page with torrent links on it")
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(30, 86400)
         self.interval_spin.setSuffix(" s")
@@ -2030,10 +2076,16 @@ class RssSourceDialog(QDialog):
         form = QFormLayout()
         form.addRow("", self.enabled_check)
         form.addRow("Name:", self.name_edit)
-        form.addRow("Feed URL:", self.url_edit)
+        form.addRow("Feed or web page:", self.url_edit)
         form.addRow("Poll every:", self.interval_spin)
 
         self.filter_list = FilterListWidget(self, s["filters"])
+        self.global_filters_check = QCheckBox("Also use the global filters")
+        self.global_filters_check.setToolTip(
+            "Off: only the filters above apply. With none above either, this "
+            "source grabs everything it sees."
+        )
+        self.global_filters_check.setChecked(bool(s["use_global_filters"]))
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -2043,6 +2095,7 @@ class RssSourceDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(QLabel("<b>Filters</b> (an item is grabbed if it matches any one of these)"))
         layout.addWidget(self.filter_list)
+        layout.addWidget(self.global_filters_check)
         layout.addWidget(buttons)
 
     def get_source(self):
@@ -2052,8 +2105,84 @@ class RssSourceDialog(QDialog):
             "name": self.name_edit.text().strip() or "Unnamed RSS feed",
             "url": self.url_edit.text().strip(),
             "poll_interval_sec": self.interval_spin.value(),
+            "use_global_filters": self.global_filters_check.isChecked(),
             "filters": self.filter_list.filters,
         }
+
+
+# Sites offered by "Add from list...". Either a feed or a page with torrent
+# links; rtorrent_autograb.py reads both.
+SITES = [
+    ("DistroWatch", "https://distrowatch.com/dwres.php?resource=bittorrent",
+     "New torrents for all kinds of Linux and BSD systems"),
+    ("LinuxTracker", "https://linuxtracker.org/torrents/",
+     "Community tracker for Linux and BSD images"),
+    ("FOSS Torrents", "https://fosstorrents.com/feed/torrents.xml",
+     "Linux, free games and open-source software"),
+    ("Debian", "https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/",
+     "Official, current stable release (64-bit PC)"),
+    ("Fedora", "https://torrent.fedoraproject.org/torrents/",
+     "Official, all editions"),
+    ("Ubuntu", "https://ubuntu.com/download/alternative-downloads",
+     "Official, supported releases"),
+    ("Arch Linux", "https://archlinux.org/releng/releases/",
+     "Official, monthly images"),
+    ("Internet Archive",
+     "https://archive.org/advancedsearch.php?q=title:({keywords})%20AND%20format:(%22Archive%20BitTorrent%22)"
+     "&fl[]=identifier&fl[]=title&fl[]=item_size&sort[]=publicdate%20desc&rows=100&output=json",
+     "Books, films, music and software (searches for your keywords)"),
+    ("Academic Torrents", "https://academictorrents.com/rss.xml",
+     "Research datasets, papers and courses"),
+    ("PandaCD", "https://pandacd.io/api/torznab?t=search&limit=100",
+     "Creative Commons and artist-approved music"),
+    ("bt.etree", "https://bt.etree.org/",
+     "Live concert recordings, from bands that allow taping"),
+]
+
+
+class SitesDialog(QDialog):
+    """Tick boxes for SITES; ticked ones become ordinary RSS sources."""
+
+    def __init__(self, parent, sources):
+        super().__init__(parent)
+        self.setWindowTitle("Add from list")
+        self.setMinimumWidth(560)
+        added = {s.get("url") for s in sources}
+        self.list_widget = QListWidget()
+        for name, url, about in SITES:
+            item = QListWidgetItem(f"{name} \u2014 {about}")
+            item.setToolTip(url)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if url in added else Qt.CheckState.Unchecked)
+            self.list_widget.addItem(item)
+
+        note = QLabel("Tick the sites to watch. Your global filters decide what is grabbed from them.")
+        note.setWordWrap(True)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(note)
+        layout.addWidget(self.list_widget)
+        layout.addWidget(buttons)
+
+    def updated_sources(self, sources):
+        """`sources` with newly ticked sites added and unticked ones removed.
+        Everything else, including changes made to a site's entry, is kept."""
+        ticked = {
+            url: name for row, (name, url, _about) in enumerate(SITES)
+            if self.list_widget.item(row).checkState() == Qt.CheckState.Checked
+        }
+        listed = {url for _name, url, _about in SITES}
+        result = [s for s in sources if s.get("url") not in listed or s.get("url") in ticked]
+        present = {s.get("url") for s in result}
+        for url, name in ticked.items():
+            if url not in present:
+                result.append(dict(
+                    DEFAULT_RSS_SOURCE, id=uuid.uuid4().hex[:8], name=name, url=url,
+                    poll_interval_sec=3600, filters=[],
+                ))
+        return result
 
 
 class AutomationDialog(QDialog):
@@ -2070,6 +2199,13 @@ class AutomationDialog(QDialog):
         self.log_path = log_path
         self.state_path = state_path
         self.cfg = None  # loaded lazily
+        self.saved_cfg = None  # as last loaded or saved, to detect unsaved changes
+        self.config_loaded = False
+        self.site_status = {}  # source id -> result of the daemon's latest check
+        self._refresh_waiting = {}
+        self._refresh_tries = 0
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.timeout.connect(self._check_refresh_progress)
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
@@ -2080,19 +2216,58 @@ class AutomationDialog(QDialog):
         self.irc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.irc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.irc_table.doubleClicked.connect(lambda _: self.edit_irc_source())
-        irc_tab = self._build_source_tab(
+        self.irc_tab = self._build_source_tab(
             self.irc_table, self.add_irc_source, self.edit_irc_source, self.remove_irc_source
         )
 
-        self.rss_table = QTableWidget(0, 3)
-        self.rss_table.setHorizontalHeaderLabels(["Name", "Feed URL", "Interval"])
+        self.rss_table = QTableWidget(0, 4)
+        self.rss_table.setHorizontalHeaderLabels(["Name", "Address", "Interval", "Last check"])
+        self.rss_table.setColumnWidth(0, 130)
+        self.rss_table.setColumnWidth(1, 210)
+        self.rss_table.setColumnWidth(2, 70)
         self.rss_table.horizontalHeader().setStretchLastSection(True)
         self.rss_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.rss_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.rss_table.doubleClicked.connect(lambda _: self.edit_rss_source())
-        rss_tab = self._build_source_tab(
-            self.rss_table, self.add_rss_source, self.edit_rss_source, self.remove_rss_source
+        self.rss_tab = self._build_source_tab(
+            self.rss_table, self.add_rss_source, self.edit_rss_source, self.remove_rss_source,
+            [("Add from list...", self.add_sites), ("Refresh sites now", self.refresh_sites)],
         )
+
+        self.global_filter_list = FilterListWidget(self, [])
+        self.global_filter_list.changed.connect(self._global_filters_changed)
+        global_note = QLabel(
+            "These apply to every IRC and RSS source, so you only enter them once. A release "
+            "is grabbed if it matches any one of these, or any of the source's own filters.\n\n"
+            "A source can opt out with \"Also use the global filters\" in its Edit window."
+        )
+        global_note.setWordWrap(True)
+        self.global_tab = QWidget()
+        global_layout = QVBoxLayout(self.global_tab)
+        global_layout.addWidget(global_note)
+        global_layout.addWidget(self.global_filter_list, 1)
+
+        self.max_grabs_spin = QSpinBox()
+        self.max_grabs_spin.setRange(0, 9999)
+        self.max_grabs_spin.setSpecialValueText("No limit")
+        self.max_grabs_spin.valueChanged.connect(lambda v: self._set_limit("max_grabs_per_day", v))
+        self.min_free_spin = QSpinBox()
+        self.min_free_spin.setRange(0, 999999)
+        self.min_free_spin.setSuffix(" GiB")
+        self.min_free_spin.setSpecialValueText("No limit")
+        self.min_free_spin.valueChanged.connect(lambda v: self._set_limit("min_free_gib", v))
+        limits_note = QLabel(
+            "These apply to all sources together. The disk check also counts what "
+            "unfinished downloads on the same disk still need.\n\n"
+            "Anything held back shows up in the activity log. Feed items are tried again "
+            "for as long as the feed lists them; IRC announcements are not."
+        )
+        limits_note.setWordWrap(True)
+        self.limits_tab = QWidget()
+        limits_form = QFormLayout(self.limits_tab)
+        limits_form.addRow("Most grabs in 24 hours:", self.max_grabs_spin)
+        limits_form.addRow("Always keep free on disk:", self.min_free_spin)
+        limits_form.addRow(limits_note)
 
         self.log_table = QTableWidget(0, 5)
         self.log_table.setHorizontalHeaderLabels(["Time", "Source", "Name", "Status", "Detail"])
@@ -2112,14 +2287,16 @@ class AutomationDialog(QDialog):
         log_layout.addLayout(log_btn_row)
 
         tabs = QTabWidget()
-        tabs.addTab(irc_tab, "IRC Sources")
-        tabs.addTab(rss_tab, "RSS Feeds")
+        tabs.addTab(self.irc_tab, "IRC Sources")
+        tabs.addTab(self.rss_tab, "RSS Feeds")
+        tabs.addTab(self.global_tab, "Global Filters")
+        tabs.addTab(self.limits_tab, "Limits")
         tabs.addTab(log_tab, "Activity Log")
 
         reload_btn = QPushButton("Reload from server")
-        reload_btn.clicked.connect(self.load_config)
-        save_btn = QPushButton("Save to server")
-        save_btn.clicked.connect(self.save_config)
+        reload_btn.clicked.connect(self.reload_config)
+        self.save_btn = QPushButton("Save to server")
+        self.save_btn.clicked.connect(self.save_config)
         reset_dedupe_btn = QPushButton("Reset dedupe...")
         reset_dedupe_btn.setToolTip(
             "Clears the \"already grabbed\" memory for every source, so anything "
@@ -2133,7 +2310,7 @@ class AutomationDialog(QDialog):
         btn_row.addWidget(reload_btn)
         btn_row.addWidget(reset_dedupe_btn)
         btn_row.addStretch()
-        btn_row.addWidget(save_btn)
+        btn_row.addWidget(self.save_btn)
         btn_row.addWidget(close_btn)
 
         layout = QVBoxLayout(self)
@@ -2143,7 +2320,7 @@ class AutomationDialog(QDialog):
 
         self.load_config()
 
-    def _build_source_tab(self, table, add_fn, edit_fn, remove_fn):
+    def _build_source_tab(self, table, add_fn, edit_fn, remove_fn, extra_buttons=()):
         add_btn = QPushButton("Add...")
         add_btn.clicked.connect(add_fn)
         edit_btn = QPushButton("Edit...")
@@ -2155,6 +2332,10 @@ class AutomationDialog(QDialog):
         btn_row.addWidget(edit_btn)
         btn_row.addWidget(remove_btn)
         btn_row.addStretch()
+        for text, fn in extra_buttons:
+            btn = QPushButton(text)
+            btn.clicked.connect(fn)
+            btn_row.addWidget(btn)
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(table)
@@ -2163,28 +2344,135 @@ class AutomationDialog(QDialog):
 
     # -- data loading / saving -------------------------------------------
 
+    def has_unsaved_changes(self):
+        return self.cfg != self.saved_cfg
+
+    def reload_config(self):
+        if self.has_unsaved_changes():
+            answer = QMessageBox.question(
+                self, "Unsaved changes",
+                "Reloading discards the changes you haven't saved to the server.",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Discard:
+                return
+        self.load_config()
+
+    def reject(self):
+        """Every way of closing the dialog ends up here: the Close button,
+        the window's own close button, and Escape."""
+        if self.has_unsaved_changes():
+            buttons = QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel
+            text = "Your changes haven't been saved to the server."
+            default = QMessageBox.StandardButton.Cancel
+            if self.config_loaded:
+                buttons |= QMessageBox.StandardButton.Save
+                default = QMessageBox.StandardButton.Save
+            else:
+                text += " Saving is off because the last reload failed."
+            answer = QMessageBox.question(self, "Unsaved changes", text, buttons, default)
+            if answer == QMessageBox.StandardButton.Save:
+                if not self.save_config():
+                    return
+            elif answer != QMessageBox.StandardButton.Discard:
+                return
+        self._refresh_timer.stop()
+        super().reject()
+
+    def _global_filters_changed(self):
+        self.cfg["global_filters"] = list(self.global_filter_list.filters)
+
+    @staticmethod
+    def _unfiltered_sources(cfg):
+        """{id: name} of enabled sources no filter applies to: these grab
+        everything."""
+        return {
+            s.get("id"): s.get("name", "?")
+            for s in (cfg.get("irc_sources") or []) + (cfg.get("rss_sources") or [])
+            if s.get("enabled", True) and not s.get("filters")
+            and not (s.get("use_global_filters", True) and cfg.get("global_filters"))
+        }
+
+    def _confirm_newly_unfiltered(self):
+        """Adding a source without any filter, or removing the last global
+        filter, means "grab everything"; make sure that's meant."""
+        before = self._unfiltered_sources(self.saved_cfg)
+        names = sorted(name for sid, name in self._unfiltered_sources(self.cfg).items() if sid not in before)
+        if not names:
+            return True
+        return QMessageBox.question(
+            self, "Grab everything?",
+            "No filter applies to these sources, so they will grab "
+            "EVERYTHING they see:\n\n" + "\n".join(f"  \u2022 {n}" for n in names)
+            + "\n\nSave anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def _refresh_limits(self):
+        limits = self.cfg.get("limits") or {}
+        for spin, key in ((self.max_grabs_spin, "max_grabs_per_day"), (self.min_free_spin, "min_free_gib")):
+            spin.blockSignals(True)
+            try:
+                spin.setValue(int(limits.get(key) or 0))
+            except (TypeError, ValueError):  # hand-edited nonsense; the daemon rejects it too
+                spin.setValue(0)
+            spin.blockSignals(False)
+
+    def _set_limit(self, key, value):
+        if not self.cfg.get("limits"):
+            self.cfg["limits"] = {}
+        self.cfg["limits"][key] = value
+
     def load_config(self):
+        self.refresh_log()
+        self.site_status = self.client.get_status(self.config_path)
         try:
             self.cfg = self.client.get_config(self.config_path)
+            self.saved_cfg = copy.deepcopy(self.cfg)
+            self.config_loaded = True
             self.status_label.setText(f"Loaded {self.config_path} over SSH.")
         except RemoteConfigError as e:
-            self.cfg = {"irc_sources": [], "rss_sources": []}
-            self.status_label.setText(f"⚠ {e}")
+            # Saving now would replace the real config with whatever is shown
+            # here (nothing, on a first load), so editing stays off until a
+            # load succeeds. Lists from an earlier load are left visible.
+            self.config_loaded = False
+            if self.cfg is None:
+                self.cfg = {"irc_sources": [], "rss_sources": []}
+                self.saved_cfg = copy.deepcopy(self.cfg)
+            self.status_label.setText(
+                f"\u26a0 Could not load the config: {e}\nEditing and saving are off so the "
+                "config on the server isn't overwritten. Fix the problem, then click "
+                "\"Reload from server\"."
+            )
+        self.irc_tab.setEnabled(self.config_loaded)
+        self.rss_tab.setEnabled(self.config_loaded)
+        self.global_tab.setEnabled(self.config_loaded)
+        self.global_filter_list.set_filters(self.cfg.get("global_filters"))
+        self.limits_tab.setEnabled(self.config_loaded)
+        self.save_btn.setEnabled(self.config_loaded)
+        self._refresh_limits()
         self._refresh_irc_table()
         self._refresh_rss_table()
-        self.refresh_log()
 
     def save_config(self):
-        if self.cfg is None:
-            return
+        """Returns True if the config was saved."""
+        if not self.config_loaded:
+            return False
+        if not self._confirm_newly_unfiltered():
+            return False
         try:
             self.client.put_config(self.config_path, self.cfg)
+            self.saved_cfg = copy.deepcopy(self.cfg)
             self.status_label.setText(
                 "Saved over SSH. rtorrent_autograb.py picks up the change "
                 "within a few seconds (it watches the file, no restart needed)."
             )
+            return True
         except RemoteConfigError as e:
             QMessageBox.warning(self, "Save failed", str(e))
+            return False
 
     def refresh_log(self):
         try:
@@ -2284,11 +2572,76 @@ class AutomationDialog(QDialog):
             self.rss_table.setItem(row, 0, QTableWidgetItem(name))
             self.rss_table.setItem(row, 1, QTableWidgetItem(s.get("url", "")))
             self.rss_table.setItem(row, 2, QTableWidgetItem(f"{s.get('poll_interval_sec', 0)} s"))
+            status = QTableWidgetItem(self._format_status(self.site_status.get(s.get("id"))))
+            status.setToolTip(status.text())
+            self.rss_table.setItem(row, 3, status)
+
+    @staticmethod
+    def _format_status(status):
+        if not status:
+            return "-"
+        try:
+            when = datetime.fromisoformat(status["time"]).astimezone().strftime("%d %b %H:%M")
+        except (KeyError, TypeError, ValueError):
+            when = "?"
+        if status.get("error"):
+            return f"{when}: {status['error']}"
+        return f"{when}: {status.get('items', 0)} found"
+
+    def refresh_sites(self):
+        """Asks the daemon to check every feed right away, then waits for the
+        results to show up in its status file."""
+        if self.has_unsaved_changes():
+            QMessageBox.information(
+                self, "Save first",
+                "Click \"Save to server\" first, so the server knows about your changes."
+            )
+            return
+        try:
+            self.client.request_poll(self.config_path)
+        except RemoteConfigError as e:
+            QMessageBox.warning(self, "Refresh failed", str(e))
+            return
+        self._refresh_waiting = {
+            s["id"]: (self.site_status.get(s["id"]) or {}).get("time")
+            for s in self.cfg.get("rss_sources") or [] if s.get("enabled", True) and s.get("id")
+        }
+        self._refresh_tries = 0
+        self.status_label.setText("Checking sites...")
+        self._refresh_timer.start(3000)
+
+    def _check_refresh_progress(self):
+        self._refresh_tries += 1
+        self.site_status = self.client.get_status(self.config_path)
+        self._refresh_rss_table()
+        pending = [
+            sid for sid, before in self._refresh_waiting.items()
+            if (self.site_status.get(sid) or {}).get("time") == before
+        ]
+        if pending and self._refresh_tries < 20:
+            return
+        self._refresh_timer.stop()
+        self.refresh_log()
+        if len(pending) == len(self._refresh_waiting) and pending:
+            self.status_label.setText(
+                "\u26a0 No answer from rtorrent_autograb.py. Is it running on the server, "
+                "and is it the latest version?"
+            )
+        elif pending:
+            self.status_label.setText(f"Checked, but {len(pending)} site(s) haven't answered yet.")
+        else:
+            self.status_label.setText("All sites checked.")
 
     def add_rss_source(self):
         dlg = RssSourceDialog(self, {})
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg.setdefault("rss_sources", []).append(dlg.get_source())
+            self._refresh_rss_table()
+
+    def add_sites(self):
+        dlg = SitesDialog(self, self.cfg.get("rss_sources") or [])
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.cfg["rss_sources"] = dlg.updated_sources(self.cfg.get("rss_sources") or [])
             self._refresh_rss_table()
 
     def edit_rss_source(self):
