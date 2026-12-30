@@ -5,7 +5,8 @@ rtorrent-autograb
 A single-file server-side daemon that:
 
   1. Watches one or more IRC "announce" channels for new-release messages.
-  2. Polls one or more RSS/Atom feeds for new items.
+  2. Polls one or more RSS/Atom feeds, or web pages with torrent links, for
+     new items.
   3. Runs each candidate release through user-defined filters (name
      keywords, quality tags, codec tags, regex, size range).
   4. Adds anything that matches straight into rtorrent over its XML-RPC/SCGI
@@ -32,8 +33,8 @@ Quick start
         # section). The GUI reaches them over the SSH connection it
         # already has configured -- nothing else to set up.
 
-    # edit the rtorrent connection section (socket path / host+port), or
-    # just do everything from the GUI's Automation dialog afterwards.
+    # edit the "rtorrent" section (socket path / host+port) by hand, then
+    # manage sources and filters from the GUI's Automation dialog.
 
     python3 rtorrent_autograb.py
         # runs in the foreground; Ctrl-C to stop. Put it behind systemd
@@ -50,17 +51,21 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import threading
 import time
-import uuid
 import xml.etree.ElementTree as ET
 import xmlrpc.client as xmlrpclib
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 # --------------------------------------------------------------------------
@@ -122,6 +127,7 @@ DEFAULT_IRC_SOURCE = {
     # extractor (first magnet: link or *.torrent URL in the line, name =
     # rest of the line).
     "line_regex": "",
+    "use_global_filters": True,
     "filters": [],
 }
 
@@ -131,6 +137,7 @@ DEFAULT_RSS_SOURCE = {
     "name": "New RSS feed",
     "url": "",
     "poll_interval_sec": 300,
+    "use_global_filters": True,
     "filters": [],
 }
 
@@ -142,11 +149,35 @@ DEFAULT_CONFIG = {
         "port": 5000,
         "download_dir": "",         # default dir for new torrents; blank = rtorrent's own default
     },
+    # Safety limits across all sources; 0 = off. Whatever they hold back isn't
+    # marked seen, so feed items are retried for as long as the feed lists them.
+    "limits": {
+        "max_grabs_per_day": 0,     # in any 24-hour period
+        "min_free_gib": 0,          # keep at least this much free on the download disk
+    },
     "user_agent": "rtorrent-autograb/1.0",
     "dedupe_max": 5000,
+    # Filters shared by every source that has use_global_filters on, tried
+    # after the source's own.
+    "global_filters": [],
     "irc_sources": [],
     "rss_sources": [],
 }
+
+
+class ConfigError(Exception):
+    pass
+
+
+def write_json(path: Path, obj, indent=None):
+    """Atomically replaces `path`, readable only by the current user (the
+    config holds IRC passwords and feed URLs with passkeys)."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(obj, f, indent=indent)
+    tmp.replace(path)
 
 
 class ConfigStore:
@@ -155,7 +186,11 @@ class ConfigStore:
     externally (by hand, or by the GUI overwriting it over SSH), so every
     read checks the file's mtime and transparently reloads + bumps a
     version counter when it has changed, which is what the watcher threads
-    poll to know when to reconnect with new settings."""
+    poll to know when to reconnect with new settings.
+
+    Raises ConfigError if the file is unreadable at startup. If it becomes
+    unreadable later (e.g. a typo in a hand edit), the last good config stays
+    in effect."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -166,16 +201,16 @@ class ConfigStore:
         self._record_mtime_locked()
 
     def _load(self):
-        if self.path.exists():
-            try:
-                with open(self.path, "r") as f:
-                    data = json.load(f)
-                cfg = copy.deepcopy(DEFAULT_CONFIG)
-                _deep_update(cfg, data)
-                return _normalize_config(cfg)
-            except (json.JSONDecodeError, OSError) as e:
-                log.error("Failed to read config %s (%s); using defaults", self.path, e)
-        return copy.deepcopy(DEFAULT_CONFIG)
+        if not self.path.exists():
+            return copy.deepcopy(DEFAULT_CONFIG)
+        try:
+            with open(self.path, "r") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object at the top level")
+            return _normalize_config(data)
+        except (ValueError, OSError) as e:  # JSONDecodeError is a ValueError
+            raise ConfigError(f"Cannot read config {self.path}: {e}")
 
     def _record_mtime_locked(self):
         try:
@@ -184,11 +219,7 @@ class ConfigStore:
             self._mtime = None
 
     def _save_locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        with open(tmp, "w") as f:
-            json.dump(self._cfg, f, indent=2)
-        tmp.replace(self.path)
+        write_json(self.path, self._cfg, indent=2)
         self._record_mtime_locked()
 
     def _maybe_reload_locked(self):
@@ -197,8 +228,12 @@ class ConfigStore:
         except OSError:
             return
         if self._mtime is None or current_mtime != self._mtime:
-            self._cfg = self._load()
             self._mtime = current_mtime
+            try:
+                self._cfg = self._load()
+            except ConfigError as e:
+                log.error("%s -- keeping the previous settings until it's fixed.", e)
+                return
             self._version += 1
             log.info("Config file changed on disk; reloaded.")
 
@@ -246,11 +281,18 @@ def _normalize_filter(f):
     return out
 
 
+def _stable_id(*parts):
+    """Id for a source written by hand without one. Derived from what the
+    source points at rather than random: dedupe keys include the id, so a new
+    one on every start would make everything in a feed look new again."""
+    return hashlib.sha1("|".join(map(str, parts)).encode("utf-8", "replace")).hexdigest()[:8]
+
+
 def _normalize_irc_source(s):
     out = copy.deepcopy(DEFAULT_IRC_SOURCE)
     _deep_update(out, s if isinstance(s, dict) else {})
     if not out["id"]:
-        out["id"] = uuid.uuid4().hex[:8]
+        out["id"] = _stable_id("irc", out["server"], out["port"])
     out["filters"] = [_normalize_filter(f) for f in out.get("filters") or []]
     return out
 
@@ -259,7 +301,7 @@ def _normalize_rss_source(s):
     out = copy.deepcopy(DEFAULT_RSS_SOURCE)
     _deep_update(out, s if isinstance(s, dict) else {})
     if not out["id"]:
-        out["id"] = uuid.uuid4().hex[:8]
+        out["id"] = _stable_id("rss", out["url"])
     out["filters"] = [_normalize_filter(f) for f in out.get("filters") or []]
     return out
 
@@ -267,8 +309,23 @@ def _normalize_rss_source(s):
 def _normalize_config(cfg):
     out = copy.deepcopy(DEFAULT_CONFIG)
     _deep_update(out, cfg if isinstance(cfg, dict) else {})
+    out["global_filters"] = [_normalize_filter(f) for f in out.get("global_filters") or []]
     out["irc_sources"] = [_normalize_irc_source(s) for s in out.get("irc_sources") or []]
     out["rss_sources"] = [_normalize_rss_source(s) for s in out.get("rss_sources") or []]
+    for key in DEFAULT_CONFIG["limits"]:
+        try:
+            out["limits"][key] = max(0, int(out["limits"][key]))
+        except (TypeError, ValueError):
+            # Refuse rather than guess: treating it as 0 would turn the limit off.
+            raise ValueError(f"limits.{key} must be a whole number")
+    for sources in (out["irc_sources"], out["rss_sources"]):
+        used = set()
+        for s in sources:  # two sources sharing an id would hide one of them
+            base, n = s["id"], 2
+            while s["id"] in used:
+                s["id"] = f"{base}-{n}"
+                n += 1
+            used.add(s["id"])
     return out
 
 
@@ -313,11 +370,11 @@ class GrabLog:
             self._mtime = current
 
     def _save_locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        with open(tmp, "w") as f:
-            json.dump({"entries": self._entries}, f, indent=2)
-        tmp.replace(self.path)
+        # A full disk must not take the watcher threads down with it.
+        try:
+            write_json(self.path, {"entries": self._entries}, indent=2)
+        except OSError as e:
+            log.error("Could not write activity log %s: %s", self.path, e)
         self._mtime = self._stat_mtime()
 
     def add(self, source_type, source_name, name, status, detail=""):
@@ -328,7 +385,7 @@ class GrabLog:
                 "source_type": source_type,
                 "source_name": source_name,
                 "name": name,
-                "status": status,   # "added" | "filtered_out" | "error" | "duplicate"
+                "status": status,   # "added" | "filtered_out" | "held" | "error" | "duplicate"
                 "detail": detail,
             })
             if len(self._entries) > self.cap:
@@ -389,11 +446,10 @@ class SeenStore:
             self._mtime = current
 
     def _save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        with open(tmp, "w") as f:
-            json.dump({"seen": self._seen}, f)
-        tmp.replace(self.path)
+        try:
+            write_json(self.path, {"seen": self._seen})
+        except OSError as e:
+            log.error("Could not write dedupe store %s: %s", self.path, e)
         self._mtime = self._stat_mtime()
 
     def has(self, key):
@@ -431,6 +487,125 @@ class SeenStore:
 
 
 # --------------------------------------------------------------------------
+# Result of the latest check of each feed/page, for the GUI to display
+# --------------------------------------------------------------------------
+
+class SourceStatus:
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._status = {}   # source id -> {"time", "items", "error"}
+
+    def record(self, source_id, items=0, error=""):
+        with self._lock:
+            self._status[source_id] = {
+                "time": datetime.now(timezone.utc).isoformat(), "items": items, "error": error,
+            }
+            self._save_locked()
+
+    def keep_only(self, source_ids):
+        with self._lock:
+            self._status = {k: v for k, v in self._status.items() if k in source_ids}
+            self._save_locked()
+
+    def _save_locked(self):
+        try:
+            write_json(self.path, self._status)
+        except OSError as e:
+            log.error("Could not write %s: %s", self.path, e)
+
+
+# Set up in cmd_run(), like grab_log.
+source_status = None
+
+
+# --------------------------------------------------------------------------
+# Safety limits
+# --------------------------------------------------------------------------
+
+class LimitReached(Exception):
+    """A match that's being held back. The text goes in the activity log, so
+    keep changing numbers out of it or every poll would log it again."""
+
+
+class GrabCounter:
+    """Times of the grabs in the last 24 hours, persisted so that restarting
+    the daemon doesn't start a new allowance."""
+
+    PERIOD = 24 * 3600
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._times = []
+        try:
+            self._times = [float(t) for t in json.loads(path.read_text())["grabs"]]
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.error("Could not read %s (%s); counting grabs from zero", path, e)
+
+    def reserve(self, limit):
+        """Counts one grab up front, so watchers running at the same time
+        can't both take the last slot. Returns a token for release()."""
+        with self._lock:
+            now = time.time()
+            self._times = [t for t in self._times if now - self.PERIOD < t <= now]
+            if limit and len(self._times) >= limit:
+                raise LimitReached(f"daily limit of {limit} grab(s) reached")
+            self._times.append(now)
+            self._save_locked()
+            return now
+
+    def release(self, token):
+        """Gives a reservation back when nothing was added after all."""
+        with self._lock:
+            if token in self._times:
+                self._times.remove(token)
+                self._save_locked()
+
+    def _save_locked(self):
+        try:
+            write_json(self.path, {"grabs": self._times})
+        except OSError as e:
+            log.error("Could not write %s: %s", self.path, e)
+
+
+# Set up in cmd_run(), like grab_log.
+grab_counter = None
+
+
+def check_free_space(rpc, download_dir, size_bytes, min_free_gib):
+    """Raises LimitReached if adding this torrent would leave less than
+    min_free_gib on the download disk once it and every unfinished download
+    already on that disk are complete. Reads the disk directly, so it needs
+    the daemon to run on the same machine as rtorrent."""
+    if not min_free_gib:
+        return
+    cwd = rpc.call("system.cwd")
+
+    def existing(path):
+        """The path, or its nearest parent that exists already."""
+        p = Path(cwd, os.path.expanduser(path or "."))
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        return p
+
+    target = existing(download_dir or rpc.call("directory.default"))
+    device = target.stat().st_dev
+    # Free space alone isn't enough: ten torrents added a minute ago have
+    # hardly used any of theirs yet.
+    pending = sum(
+        left for left, directory in
+        rpc.call("d.multicall2", "", "main", "d.left_bytes=", "d.directory=")
+        if left > 0 and existing(directory).stat().st_dev == device
+    )
+    remaining = shutil.disk_usage(target).free - pending - (size_bytes or 0)
+    if remaining < min_free_gib * 1024 ** 3:
+        raise LimitReached(f"would leave less than {min_free_gib} GiB free on the disk of {target}")
+
+
+# --------------------------------------------------------------------------
 # Filter matching
 # --------------------------------------------------------------------------
 
@@ -442,8 +617,12 @@ def _keyword_present(lname: str, keyword: str) -> bool:
     leave "YTS" alone -- a plain substring check would match the "ts" inside
     "YTS" too, since "y" isn't a boundary character. Falls back to a plain
     substring check only if the keyword can't be turned into a valid regex
-    (shouldn't happen, since it's escaped first)."""
-    pattern = r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])"
+    (shouldn't happen, since it's escaped first).
+
+    Spaces in a phrase match any run of separators, so "breaking bad" finds
+    "Breaking.Bad.S01" and "breaking_bad" too."""
+    phrase = r"[\s._-]+".join(re.escape(word) for word in keyword.split())
+    pattern = r"(?<![a-z0-9])" + phrase + r"(?![a-z0-9])"
     try:
         return re.search(pattern, lname) is not None
     except re.error:
@@ -505,6 +684,14 @@ def filter_matches_verbose(name: str, size_bytes, filt: dict):
 
 def filter_matches(name: str, size_bytes, filt: dict):
     return filter_matches_verbose(name, size_bytes, filt)[0]
+
+
+def effective_filters(source, cfg):
+    """The source's own filters, then the global ones unless it opted out."""
+    filters = list(source.get("filters") or [])
+    if source.get("use_global_filters", True):
+        filters += cfg.get("global_filters") or []
+    return filters
 
 
 def first_matching_filter(name, size_bytes, filters):
@@ -597,22 +784,106 @@ def make_rpc(rt_cfg):
     return RTorrentRPC("tcp", host=rt_cfg["host"], port=rt_cfg["port"])
 
 
-def add_to_rtorrent(rpc: RTorrentRPC, uri: str, download_dir: str, user_agent: str):
-    """Adds a magnet URI directly, or downloads a .torrent file over HTTP(S)
-    first and injects its raw bytes. Returns nothing; raises on failure."""
+class MagnetRedirect(Exception):
+    """A download link turned out to lead to a magnet link."""
+
+    def __init__(self, uri):
+        super().__init__(uri)
+        self.uri = uri
+
+
+MAX_TORRENT_BYTES = 32 * 1024 * 1024
+
+
+def download_torrent(url: str, user_agent: str, follow_page=True) -> bytes:
+    """Fetches a .torrent file. The URL comes from a feed or an IRC channel,
+    so it's only allowed to point at the web, not at files on this server.
+    If it leads to a web page about one torrent, the download link on that page
+    is followed. Raises MagnetRedirect if it turns out to be a magnet link."""
+    if urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise ValueError(f"unsupported link (need magnet:, http: or https:): {url[:100]}")
+    # Escape spaces and non-ASCII characters; leaves existing %xx escapes alone.
+    url = quote(url, safe="%/:=&?~#+!$,;'@()*[]")
+    try:
+        with urlopen(Request(url, headers={"User-Agent": user_agent}), timeout=30) as resp:
+            data = resp.read(MAX_TORRENT_BYTES + 1)
+            final_url = resp.geturl()
+    except HTTPError as e:  # urllib refuses to follow redirects to non-web links
+        target = e.headers.get("Location") or ""
+        if 300 <= e.code < 400 and is_magnet(target):
+            raise MagnetRedirect(target)
+        raise
+    if len(data) > MAX_TORRENT_BYTES:
+        raise ValueError("file is too large to be a .torrent")
+    if follow_page and looks_like_html(data):
+        link = find_download_link(data, final_url)
+        if link and is_magnet(link):
+            raise MagnetRedirect(link)
+        if link:
+            return download_torrent(link, user_agent, follow_page=False)
+    return data
+
+
+def _bdecode(data, pos=0, depth=0):
+    """Minimal bencode decoder. Returns (value, next position)."""
+    if depth > 50:
+        raise ValueError("nested too deeply")
+    kind = data[pos:pos + 1]
+    if kind == b"i":
+        end = data.index(b"e", pos)
+        return int(data[pos + 1:end]), end + 1
+    if kind in (b"l", b"d"):
+        items = []
+        pos += 1
+        while data[pos:pos + 1] != b"e":
+            value, pos = _bdecode(data, pos, depth + 1)
+            items.append(value)
+        if kind == b"l":
+            return items, pos + 1
+        return dict(zip(items[::2], items[1::2])), pos + 1
+    colon = data.index(b":", pos)
+    end = colon + 1 + int(data[pos:colon])
+    if end > len(data) or end <= colon:
+        raise ValueError("truncated")
+    return data[colon + 1:end], end
+
+
+def torrent_size(data: bytes) -> int:
+    """Total size in bytes of what a .torrent file downloads. Raises
+    ValueError if it isn't one -- rtorrent itself reports success even when
+    handed garbage, so this is also the check that the download was real."""
+    try:
+        info = _bdecode(data)[0][b"info"]
+        if b"files" in info:
+            return sum(f[b"length"] for f in info[b"files"])
+        return int(info[b"length"])
+    except (ValueError, KeyError, TypeError, IndexError):
+        raise ValueError(
+            "link did not return a .torrent file (a login or details page instead?)"
+        )
+
+
+def magnet_size(uri: str):
+    """Size from a magnet link's optional xl= field, or None."""
+    xl = parse_qs(urlsplit(uri).query).get("xl", [""])[0]
+    return int(xl) if xl.isascii() and xl.isdigit() and int(xl) else None
+
+
+def is_magnet(uri: str) -> bool:
+    return uri.lower().startswith("magnet:")
+
+
+def add_to_rtorrent(rpc: RTorrentRPC, uri: str, data, download_dir: str):
+    """Adds a magnet URI, or the raw bytes of a .torrent file if data is
+    given. Returns nothing; raises on failure."""
     extra_cmds = []
     if download_dir:
         safe_dir = download_dir.replace('"', '\\"')
         extra_cmds.append(f'd.directory.set="{safe_dir}"')
-
-    if uri.startswith("magnet:"):
+    if data is None:
         rpc.call("load.start", "", uri, *extra_cmds)
-        return
-
-    req = Request(uri, headers={"User-Agent": user_agent})
-    with urlopen(req, timeout=30) as resp:
-        data = resp.read()
-    rpc.call("load.raw_start", "", xmlrpclib.Binary(data), *extra_cmds)
+    else:
+        rpc.call("load.raw_start", "", xmlrpclib.Binary(data), *extra_cmds)
 
 
 # --------------------------------------------------------------------------
@@ -620,6 +891,7 @@ def add_to_rtorrent(rpc: RTorrentRPC, uri: str, download_dir: str, user_agent: s
 # --------------------------------------------------------------------------
 
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
+TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"  # Jackett, Prowlarr
 
 
 def parse_feed(raw_bytes):
@@ -627,6 +899,8 @@ def parse_feed(raw_bytes):
     basic RSS 2.0 <item> and Atom <entry> shapes; good enough for the vast
     majority of tracker/announce feeds without pulling in a dependency."""
     root = ET.fromstring(raw_bytes)
+    if root.tag == "error":  # e.g. a wrong API key
+        raise ValueError(f"feed returned an error: {root.get('description') or root.get('code')}")
     items = []
 
     # RSS 2.0: <rss><channel><item>...
@@ -642,7 +916,13 @@ def parse_feed(raw_bytes):
                 link = url_attr.strip()
             length = enclosure.get("length")
             if length and length.isdigit():
-                size_bytes = int(length)
+                size_bytes = int(length) or None  # many feeds send 0 for "unknown"
+        attrs = {el.get("name"): el.get("value") for el in item.findall(TORZNAB_ATTR)}
+        # Unlike the enclosure's length, these are always the content's size.
+        size = (item.findtext("size") or attrs.get("size") or "").strip()
+        if size.isdigit() and int(size):
+            size_bytes = int(size)
+        link = link or (attrs.get("magneturl") or "").strip()
         if not link:
             continue
         items.append({"guid": guid, "title": title, "url": link, "size_bytes": size_bytes})
@@ -662,6 +942,180 @@ def parse_feed(raw_bytes):
             continue
         items.append({"guid": guid, "title": title, "url": link, "size_bytes": None})
 
+    return items
+
+
+# --------------------------------------------------------------------------
+# Web pages with torrent links, for sites that have no feed
+# --------------------------------------------------------------------------
+
+_INFOHASH_RE = re.compile(r"(?<![0-9a-z])[0-9a-f]{40}(?![0-9a-z])", re.IGNORECASE)
+
+
+def looks_like_html(data: bytes) -> bool:
+    start = data[:2048].lower()
+    return b"<html" in start or b"<!doctype html" in start
+
+
+class _LinkCollector(HTMLParser):
+    """Collects (absolute url, link text) for every link on a page."""
+
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.links = []
+        self._href = None
+        self._text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "base" and dict(attrs).get("href"):
+            self.base_url = urljoin(self.base_url, dict(attrs)["href"])
+        elif tag == "a":
+            self._finish_link()  # a missing </a> must not swallow the next link
+            self._href = dict(attrs).get("href")
+
+    def handle_data(self, data):
+        if self._href:
+            self._text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self._finish_link()
+
+    def close(self):
+        super().close()
+        self._finish_link()
+
+    def _finish_link(self):
+        if self._href:
+            try:
+                url = urljoin(self.base_url, self._href.strip())
+            except ValueError:  # malformed address
+                url = None
+            if url:
+                self.links.append((url, " ".join("".join(self._text).split())))
+        self._href = None
+        self._text = []
+
+
+def infohash_in(url: str):
+    m = _INFOHASH_RE.search(unquote(url))
+    return m.group(0).lower() if m else None
+
+
+def page_links(raw_bytes, base_url):
+    """Every link address on a page, made absolute."""
+    collector = _LinkCollector(base_url)
+    collector.feed(raw_bytes.decode("utf-8", errors="replace"))
+    collector.close()
+    return [url for url, _text in collector.links]
+
+
+def parse_page(raw_bytes, base_url):
+    """Returns the same kind of list as parse_feed(), from the links on a web
+    page: magnet links, links to .torrent files, and links to pages about one
+    torrent (recognised by the torrent's hash being part of the address)."""
+    collector = _LinkCollector(base_url)
+    collector.feed(raw_bytes.decode("utf-8", errors="replace"))
+    collector.close()
+    items = {}
+    for url, text in collector.links:
+        if is_magnet(url):
+            kind = "magnet"
+            title = parse_qs(urlsplit(url).query).get("dn", [""])[0] or text
+            key = infohash_in(url) or url
+        elif not url.lower().startswith(("http://", "https://")):
+            continue
+        else:
+            # ".../x.torrent?key=1" or "download.php?file=x.torrent"
+            parts = urlsplit(url)
+            names = [unquote(parts.path.rpartition("/")[2])] + [v for vs in parse_qs(parts.query).values() for v in vs]
+            filename = next((n for n in names if n.lower().endswith(".torrent")), "")
+            if filename:
+                kind, title, key = "torrent", filename.rpartition("/")[2][:-len(".torrent")], url
+            elif infohash_in(url):
+                kind, title, key = "page", text, infohash_in(url)
+            else:
+                continue
+        known = items.get(key)
+        if known is None:
+            items[key] = {"guid": key, "title": title, "url": url, "size_bytes": None, "kind": kind}
+            continue
+        # The same torrent linked twice, e.g. its name and a magnet icon.
+        if known["kind"] == "page" and kind == "magnet":
+            known.update(url=url, kind=kind)
+        if len(title) > len(known["title"]):
+            known["title"] = title
+    return [item for item in items.values() if item["title"]]
+
+
+def find_download_link(raw_bytes, page_url):
+    """The download link on a page about one torrent, or None. Never guesses:
+    such pages often list related torrents too."""
+    links = [i for i in parse_page(raw_bytes, page_url) if i["kind"] != "page"]
+    wanted = infohash_in(page_url)
+    if wanted:
+        for url in page_links(raw_bytes, page_url):
+            if not is_magnet(url) and infohash_in(url) == wanted and "download" in url.lower():
+                return url
+        for item in links:
+            if infohash_in(item["url"]) == wanted:
+                return item["url"]
+    for kind in ("torrent", "magnet"):
+        urls = {i["url"] for i in links if i["kind"] == kind}
+        if len(urls) == 1 and not (wanted and kind == "magnet"):
+            return urls.pop()
+    # The hash alone is enough for a magnet link (found through DHT).
+    return f"magnet:?xt=urn:btih:{wanted}" if wanted else None
+
+
+def parse_internet_archive(raw_bytes):
+    """Results of archive.org's search API."""
+    items = []
+    for doc in json.loads(raw_bytes)["response"]["docs"]:
+        ident = quote(doc["identifier"])
+        items.append({
+            "guid": doc["identifier"],
+            "title": str(doc.get("title") or doc["identifier"]),
+            "url": f"https://archive.org/download/{ident}/{ident}_archive.torrent",
+            "size_bytes": int(doc.get("item_size") or 0) or None,
+        })
+    return items
+
+
+def fill_in_keywords(url, filters):
+    """Sites far too big to watch as a whole are searched instead: {keywords}
+    in the address becomes the include keywords of the filters that apply."""
+    if "{keywords}" not in url:
+        return url
+    words = []
+    for f in filters:
+        if f.get("enabled", True):
+            words += [w.replace('"', "").strip() for w in f.get("include_keywords") or []]
+    words = sorted({w for w in words if w})
+    if not words:
+        raise ValueError("this site is searched by keyword, so it needs a filter with include keywords")
+    return url.replace("{keywords}", quote(" OR ".join(f'"{w}"' for w in words), safe=""))
+
+
+def parse_source(raw_bytes, url):
+    """Parses a feed, or if it isn't one, a web page."""
+    if urlsplit(url).hostname == "archive.org" and raw_bytes.lstrip().startswith(b"{"):
+        return parse_internet_archive(raw_bytes)
+    try:
+        is_page = ET.fromstring(raw_bytes).tag.rpartition("}")[2].lower() == "html"
+    except ET.ParseError:
+        if not looks_like_html(raw_bytes):
+            raise
+        is_page = True
+    if not is_page:
+        return parse_feed(raw_bytes)
+    items = parse_page(raw_bytes, url)
+    if not items:
+        raise ValueError(
+            "this is a web page without any torrent links (is the address right, "
+            "or does the site need a login?)"
+        )
     return items
 
 
@@ -722,6 +1176,8 @@ class Watcher(threading.Thread):
         self.cfg_store = cfg_store
         self.seen = seen
         self._stop_event = threading.Event()
+        self._last_outcome = {}  # dedupe key -> (status, detail) last logged
+        self._sizes = {}         # dedupe key -> size read from the .torrent itself
 
     def stop(self):
         self._stop_event.set()
@@ -729,27 +1185,49 @@ class Watcher(threading.Thread):
     def stopped(self):
         return self._stop_event.is_set()
 
-    def handle_candidate(self, dedupe_key, name, url, size_bytes):
-        rt_cfg = self.cfg_store.get()["rtorrent"]
-        user_agent = self.cfg_store.get()["user_agent"]
+    def _report(self, key, name, status, detail=""):
+        """Adds an activity log entry, unless it's the same outcome for the
+        same item as last time. A feed serves the same items on every poll;
+        repeating them would push the actual grabs out of the log."""
+        if self._last_outcome.get(key) == (status, detail):
+            return False
+        self._last_outcome[key] = (status, detail)
         source_name = self.source.get("name", self.source.get("id", "?"))
-        filters = self.source.get("filters") or []
+        grab_log.add(self.source_type, source_name, name, status, detail=detail)
+        return True
 
-        if filters:
-            filt, reasons = first_matching_filter_verbose(name, size_bytes, filters)
-            if filt is None:
-                detail = "; ".join(f"{fname}: {reason}" for fname, reason in reasons)
-                grab_log.add(self.source_type, source_name, name, "filtered_out", detail=detail)
-                return
-            matched_filter_name = filt.get("name")
-            download_dir = filt.get("download_dir") or rt_cfg.get("download_dir") or ""
-        else:
-            # No filters configured on this source at all means no
+    # A feed's "length" is often that of the .torrent file, not the content.
+    # Below this it says nothing about the content.
+    MIN_BELIEVABLE_SIZE = 10 * 1024 * 1024
+
+    def _match(self, name, size_bytes, cfg):
+        """Returns (matched filter, None) or (None, why nothing matched)."""
+        filters = effective_filters(self.source, cfg)
+        if not filters:
+            # No filters applying to this source at all means no
             # restrictions -- grab everything it sees. If you don't want a
             # source grabbing anything, disable the source itself; there's
             # no separate "on, but blocks everything" state.
-            matched_filter_name = "(no filters configured -- grabbing everything)"
-            download_dir = rt_cfg.get("download_dir") or ""
+            return {"name": "(no filters configured -- grabbing everything)"}, None
+        filt, reasons = first_matching_filter_verbose(name, size_bytes, filters)
+        return filt, "; ".join(f"{fname}: {reason}" for fname, reason in reasons)
+
+    def handle_candidate(self, dedupe_key, name, url, size_bytes):
+        cfg = self.cfg_store.get()
+        source_name = self.source.get("name", self.source.get("id", "?"))
+
+        # Best size known without downloading anything. It only serves to
+        # reject early; for .torrent links the real size is checked below.
+        if is_magnet(url):
+            size_bytes = magnet_size(url) or size_bytes
+        elif dedupe_key in self._sizes:
+            size_bytes = self._sizes[dedupe_key]
+        elif size_bytes is not None and size_bytes < self.MIN_BELIEVABLE_SIZE:
+            size_bytes = None
+        filt, why_not = self._match(name, size_bytes, cfg)
+        if filt is None:
+            self._report(dedupe_key, name, "filtered_out", why_not)
+            return
 
         # Dedupe is only checked/recorded once something actually matched
         # (or, with no filters, would unconditionally match), and only
@@ -759,19 +1237,57 @@ class Watcher(threading.Thread):
         # it) could never pick that item back up even though it never
         # actually got added.
         if dedupe_key is not None and self.seen.has(dedupe_key):
-            grab_log.add(self.source_type, source_name, name, "duplicate")
+            # In a feed this just means "still listed since we grabbed it".
+            if self.source_type != "rss":
+                self._report(dedupe_key, name, "duplicate")
             return
 
+        def check_disk():
+            check_free_space(rpc, download_dir(), size_bytes, cfg["limits"]["min_free_gib"])
+
+        def download_dir():
+            return filt.get("download_dir") or cfg["rtorrent"].get("download_dir") or ""
+
+        rpc = make_rpc(cfg["rtorrent"])
+        token = None
+        added = False
         try:
-            rpc = make_rpc(rt_cfg)
-            add_to_rtorrent(rpc, url, download_dir, user_agent)
+            # Checked before downloading as well, so an item that's held back
+            # doesn't fetch its .torrent again on every poll.
+            check_disk()
+            token = grab_counter.reserve(cfg["limits"]["max_grabs_per_day"])
+            data = None
+            if not is_magnet(url):
+                try:
+                    data = download_torrent(url, cfg["user_agent"])
+                    size_bytes = self._sizes[dedupe_key] = torrent_size(data)
+                except MagnetRedirect as e:
+                    url = e.uri
+                    size_bytes = magnet_size(url) or size_bytes
+                filt, why_not = self._match(name, size_bytes, cfg)
+                if filt is None:
+                    self._report(dedupe_key, name, "filtered_out", why_not)
+                    return
+                check_disk()
+            add_to_rtorrent(rpc, url, data, download_dir())
+            added = True
             if dedupe_key is not None:
                 self.seen.mark(dedupe_key)
-            grab_log.add(self.source_type, source_name, name, "added", detail=f"matched filter '{matched_filter_name}'")
-            log.info("[%s] Added: %s (filter: %s)", source_name, name, matched_filter_name)
+            detail = f"matched filter '{filt.get('name')}'"
+            if size_bytes is None and (filt.get("min_size_mb") or filt.get("max_size_mb")):
+                detail += " (magnet link without a size, so its size limits were not checked)"
+            self._report(dedupe_key, name, "added", detail)
+            log.info("[%s] Added: %s (filter: %s)", source_name, name, filt.get("name"))
+        except LimitReached as e:
+            retry = "retrying while it's in the feed" if self.source_type == "rss" else "not retried"
+            if self._report(dedupe_key, name, "held", f"{e}; {retry}"):
+                log.warning("[%s] Held back '%s': %s", source_name, name, e)
         except Exception as e:
-            grab_log.add(self.source_type, source_name, name, "error", detail=str(e))
-            log.error("[%s] Failed to add '%s': %s", source_name, name, e)
+            if self._report(dedupe_key, name, "error", str(e)):
+                log.error("[%s] Failed to add '%s': %s", source_name, name, e)
+        finally:
+            if token is not None and not added:
+                grab_counter.release(token)
 
 
 # --------------------------------------------------------------------------
@@ -780,27 +1296,46 @@ class Watcher(threading.Thread):
 
 class IrcWatcher(Watcher):
     RECONNECT_BACKOFF = [5, 15, 30, 60, 120, 300]
+    STABLE_AFTER = 120  # seconds connected before the backoff starts over
+    # Replies meaning we did not get into a channel.
+    JOIN_ERRORS = {"403", "405", "471", "473", "474", "475", "477", "489"}
 
     def __init__(self, source, cfg_store, seen):
         super().__init__(source, "irc", cfg_store, seen)
         self._sock = None
         self._buf = b""
+        self._welcomed = False
+        self._nick = ""
 
     def run(self):
         attempt = 0
         while not self.stopped():
+            started = time.monotonic()
             try:
                 self._connect_and_loop()
-                attempt = 0  # clean exit (stop requested) -- don't backoff
             except Exception as e:
                 if self.stopped():
                     break
+                if time.monotonic() - started > self.STABLE_AFTER:
+                    attempt = 0  # it was working; don't wait as if it never did
                 delay = self.RECONNECT_BACKOFF[min(attempt, len(self.RECONNECT_BACKOFF) - 1)]
                 log.warning("[irc:%s] connection error (%s); reconnecting in %ss",
                             self.source.get("name"), e, delay)
                 attempt += 1
+                self._close()
                 self._stop_event.wait(delay)
         self._close()
+
+    def stop(self):
+        """Also ends a blocking recv(), which could otherwise keep the old
+        connection (and its nick) alive for minutes next to the new one."""
+        super().stop()
+        sock = self._sock
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _close(self):
         if self._sock:
@@ -815,23 +1350,24 @@ class IrcWatcher(Watcher):
 
     def _connect_and_loop(self):
         src = self.source
+        # Per connection: joining before the server's welcome is refused.
+        self._welcomed = False
         raw = socket.create_connection((src["server"], src["port"]), timeout=30)
-        raw.settimeout(300)  # server should PING at least this often
+        self._sock = raw  # so it gets closed if the TLS handshake fails
         if src.get("tls", True):
             ctx = ssl.create_default_context()
             if not src.get("tls_verify", True):
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             self._sock = ctx.wrap_socket(raw, server_hostname=src["server"])
-        else:
-            self._sock = raw
+        self._sock.settimeout(300)  # server should PING at least this often
 
         log.info("[irc:%s] connected to %s:%s", src.get("name"), src["server"], src["port"])
         if src.get("server_password"):
             self._send(f"PASS {src['server_password']}")
-        nick = src.get("nick") or "autograb"
-        self._send(f"NICK {nick}")
-        self._send(f"USER {nick} 0 * :{nick}")
+        self._nick = src.get("nick") or "autograb"
+        self._send(f"NICK {self._nick}")
+        self._send(f"USER {self._nick} 0 * :{self._nick}")
 
         joined = False
         self._buf = b""
@@ -849,8 +1385,6 @@ class IrcWatcher(Watcher):
                 if not joined and self._welcomed:
                     self._after_welcome(src)
                     joined = True
-
-    _welcomed = False
 
     def _after_welcome(self, src):
         if src.get("nickserv_password"):
@@ -874,6 +1408,17 @@ class IrcWatcher(Watcher):
         if len(parts) >= 2 and parts[1] == "001":
             self._welcomed = True
             return
+        # 433 = nick in use, e.g. our own previous connection not timed out yet
+        if len(parts) >= 2 and parts[1] == "433" and not self._welcomed:
+            self._nick += "_"
+            log.warning("[irc:%s] nick in use; trying %s", src.get("name"), self._nick)
+            self._send(f"NICK {self._nick}")
+            return
+        if len(parts) >= 4 and parts[1] in self.JOIN_ERRORS:
+            channel, _, reason = parts[3].partition(" :")
+            log.warning("[irc:%s] could not join %s: %s", src.get("name"), channel, reason)
+            self._report(("join", channel), "(join channel)", "error", f"{channel}: {reason}")
+            return
 
         # :nick!user@host PRIVMSG #channel :message text
         if " PRIVMSG " not in line:
@@ -890,6 +1435,7 @@ class IrcWatcher(Watcher):
         if not result:
             return
         name, url = result
+        self._sizes.clear()  # only useful for feeds, which repeat their items
         dedupe_key = "irc:" + hashlib.sha1((src["id"] + "|" + url).encode("utf-8", "replace")).hexdigest()
         self.handle_candidate(dedupe_key, name, url, size_bytes=None)
 
@@ -901,27 +1447,43 @@ class IrcWatcher(Watcher):
 class RssWatcher(Watcher):
     def __init__(self, source, cfg_store, seen):
         super().__init__(source, "rss", cfg_store, seen)
+        self._wake = threading.Event()
+
+    def stop(self):
+        super().stop()
+        self._wake.set()
+
+    def poll_now(self):
+        self._wake.set()
 
     def run(self):
         src = self.source
         interval = max(30, int(src.get("poll_interval_sec", 300)))
         # small stagger so a config reload doesn't hammer every feed at once
-        self._stop_event.wait(min(5, interval))
+        self._wake.wait(min(5, interval))
         while not self.stopped():
+            self._wake.clear()
             try:
                 self._poll_once()
+                self._last_outcome.pop("feed", None)  # so a later failure is logged again
             except Exception as e:
                 log.error("[rss:%s] poll failed: %s", src.get("name"), e)
-                grab_log.add("rss", src.get("name", src.get("id")), "(feed fetch)", "error", detail=str(e))
-            self._stop_event.wait(interval)
+                source_status.record(src["id"], error=str(e))
+                self._report("feed", "(feed fetch)", "error", str(e))
+            if not self.stopped():
+                self._wake.wait(interval)
 
     def _poll_once(self):
         src = self.source
-        user_agent = self.cfg_store.get()["user_agent"]
-        req = Request(src["url"], headers={"User-Agent": user_agent})
-        with urlopen(req, timeout=30) as resp:
+        cfg = self.cfg_store.get()
+        url = fill_in_keywords(src["url"], effective_filters(src, cfg))
+        req = Request(url, headers={"User-Agent": cfg["user_agent"]})
+        # Generous, because Jackett asks all its sites before it answers.
+        with urlopen(req, timeout=90) as resp:
             raw = resp.read()
-        items = parse_feed(raw)
+            final_url = resp.geturl()
+        items = parse_source(raw, final_url)
+        source_status.record(src["id"], items=len(items))
         # Always logged (not just on error), because a feed returning zero
         # items -- wrong URL, an auth wall serving an HTML error page instead
         # of RSS, an empty category -- would otherwise be silent: nothing
@@ -935,8 +1497,16 @@ class RssWatcher(Watcher):
                 "from the server (wget/curl it there), and that it doesn't require auth "
                 "this request isn't sending.", src.get("name"),
             )
-        for item in items:
-            dedupe_key = "rss:" + hashlib.sha1((src["id"] + "|" + item["guid"]).encode("utf-8", "replace")).hexdigest()
+        current = {
+            "rss:" + hashlib.sha1((src["id"] + "|" + item["guid"]).encode("utf-8", "replace")).hexdigest(): item
+            for item in items
+        }
+        # Forget items that dropped out of the feed, so this can't grow forever.
+        self._last_outcome = {k: v for k, v in self._last_outcome.items() if k in current or k == "feed"}
+        self._sizes = {k: v for k, v in self._sizes.items() if k in current}
+        for dedupe_key, item in current.items():
+            if self.stopped():  # settings changed; the replacement takes over
+                return
             self.handle_candidate(dedupe_key, item["title"] or item["url"], item["url"], item["size_bytes"])
 
 
@@ -962,9 +1532,22 @@ class SourceManager(threading.Thread):
             if version != self._last_version:
                 self._reconcile()
                 self._last_version = version
+            self._handle_poll_request()
             self._stop_event.wait(2)
         for w in self._threads.values():
             w.stop()
+
+    def _handle_poll_request(self):
+        """The GUI's "Refresh sites now" creates this file over SSH."""
+        request = self.cfg_store.path.parent / "poll-now"
+        try:
+            request.unlink()
+        except OSError:  # normally: there is no request
+            return
+        log.info("Refresh requested; checking all feeds now.")
+        for w in self._threads.values():
+            if isinstance(w, RssWatcher):
+                w.poll_now()
 
     def _reconcile(self):
         cfg = self.cfg_store.get()
@@ -975,6 +1558,7 @@ class SourceManager(threading.Thread):
         for s in cfg["rss_sources"]:
             if s.get("enabled", True) and s.get("url"):
                 wanted[("rss", s["id"])] = s
+        source_status.keep_only({sid for kind, sid in wanted if kind == "rss"})
 
         # Stop/replace anything removed, disabled, or whose settings changed.
         for key in list(self._threads.keys()):
@@ -991,7 +1575,7 @@ class SourceManager(threading.Thread):
                 continue
             kind, _id = key
             log.info("Starting %s watcher: %s", kind, source.get("name"))
-            filters = source.get("filters") or []
+            filters = effective_filters(source, cfg)
             if not filters:
                 log.info(
                     "%s source '%s' has no filters configured -- it will grab EVERYTHING "
@@ -1035,15 +1619,18 @@ def cmd_init(args):
     print(f"  Config path: {args.config}")
     print(f"  Log path:    {log_path}")
     print()
-    print("Next, set rtorrent.socket_path (or host/port) in the config, or")
-    print("via the GUI's Automation dialog, then run: python3 rtorrent_autograb.py")
+    print("Next, set rtorrent.socket_path (or host/port) in the config file,")
+    print("then run: python3 rtorrent_autograb.py")
 
 
 def cmd_run(args):
     setup_logging(args.verbose)
-    global grab_log
+    global grab_log, grab_counter, source_status
     log_path = args.log_file or (args.config.parent / "activity.json")
     grab_log = GrabLog(log_path, cap=500)
+
+    source_status = SourceStatus(args.config.parent / "status.json")
+    grab_counter = GrabCounter(args.state.parent / "grabs.json")
 
     cfg_store = ConfigStore(args.config)
     seen = SeenStore(args.state, cap=cfg_store.get().get("dedupe_max", 5000))
@@ -1098,11 +1685,14 @@ def build_arg_parser():
 
 def main():
     args = build_arg_parser().parse_args()
-    if args.init:
-        setup_logging(args.verbose)
-        cmd_init(args)
-    else:
-        cmd_run(args)
+    try:
+        if args.init:
+            setup_logging(args.verbose)
+            cmd_init(args)
+        else:
+            cmd_run(args)
+    except ConfigError as e:
+        raise SystemExit(f"{e}\nFix the file (nothing was changed) and try again.")
 
 
 if __name__ == "__main__":
