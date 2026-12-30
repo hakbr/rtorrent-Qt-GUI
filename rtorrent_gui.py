@@ -24,13 +24,17 @@ Run:
 
 import sys
 import os
+import ipaddress
 import json
 import re
 import socket
 import shlex
 import shutil
+import sqlite3
 import time
 import subprocess
+import urllib.error
+import urllib.request
 import xmlrpc.client as xmlrpclib
 from datetime import timedelta
 from pathlib import Path
@@ -52,10 +56,6 @@ from PyQt6.QtGui import QIcon, QAction
 
 import copy
 import uuid
-import ipaddress
-import urllib.request
-import urllib.error
-from urllib.parse import quote
 
 # Password auth stores the secret in the OS keychain via the `keyring`
 # package when it's available (pip install keyring / apt install
@@ -73,6 +73,17 @@ KEYRING_SERVICE = "rtorrent-qt-gui"
 
 CONFIG_DIR = Path.home() / ".config" / "rtorrent-qt-gui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+
+# Peer locations come from ip-api.com (free, no key, non-commercial use) and
+# are remembered in GEO_DB_FILE, so each host is only asked about once.
+# The free service has no HTTPS and allows 15 batch requests per minute.
+GEO_DB_FILE = Path.home() / ".local" / "share" / "rtorrent-qt-gui" / "geo_hosts.sqlite"
+GEO_API_URL = "http://ip-api.com/batch?fields=status,query,country,regionName,city"
+GEO_BATCH_SIZE = 100         # most addresses the service takes per request
+GEO_MIN_INTERVAL = 5         # seconds between requests (at most 12 per minute)
+GEO_ERROR_WAIT = 60          # seconds to leave the service alone after a failure
+GEO_MAX_AGE = 90 * 86400     # look a host up again after this many seconds
+
 
 DEFAULT_CONFIG = {
     "mode": "unix",              # "unix" or "tcp"
@@ -360,6 +371,119 @@ def fetch_trackers(rpc: RTorrentRPC, torrent_hash):
 def fetch_peers(rpc: RTorrentRPC, torrent_hash):
     rows = rpc.call("p.multicall", torrent_hash, "", *PEER_FIELDS)
     return [dict(zip(PEER_KEYS, row)) for row in rows]
+
+
+FILE_FIELDS = ["f.path=", "f.size_bytes=", "f.completed_chunks=", "f.size_chunks=", "f.priority="]
+FILE_KEYS = ["path", "size_bytes", "completed_chunks", "size_chunks", "priority"]
+
+
+def fetch_files(rpc: RTorrentRPC, torrent_hash):
+    rows = rpc.call("f.multicall", torrent_hash, "", *FILE_FIELDS)
+    return [dict(zip(FILE_KEYS, row)) for row in rows]
+
+
+# --------------------------------------------------------------------------
+# Peer geolookup
+# --------------------------------------------------------------------------
+
+class GeoLookup:
+    """Country, province/state and city per IP: local database first, then ip-api.com
+    in batches for hosts that aren't known yet."""
+
+    def __init__(self):
+        self._next_request = 0.0  # time.monotonic() before which we stay quiet
+
+    def _open(self):
+        GEO_DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(GEO_DB_FILE, timeout=5)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS hosts "
+            "(ip TEXT PRIMARY KEY, country TEXT, province TEXT, looked_up INTEGER, city TEXT)"
+        )
+        # Databases from before city was added: hosts in them get a NULL city,
+        # which known() treats as not looked up yet.
+        if "city" not in [col[1] for col in db.execute("PRAGMA table_info(hosts)")]:
+            try:
+                db.execute("ALTER TABLE hosts ADD COLUMN city TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another window just added it
+                    db.close()
+                    raise
+        return db
+
+    @staticmethod
+    def normalize(address):
+        """Canonical form of a public IP, or None if there's nothing to look up
+        (private, reserved or malformed)."""
+        try:
+            ip = ipaddress.ip_address(address.strip("[]"))
+        except ValueError:
+            return None
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return str(ip) if ip.is_global and not ip.is_multicast else None
+
+    def known(self, ips):
+        """{ip: (country, province, city)} for the hosts in the local database."""
+        found = {}
+        db = self._open()
+        try:
+            for ip in ips:
+                row = db.execute(
+                    "SELECT country, province, city FROM hosts "
+                    "WHERE ip = ? AND looked_up > ? AND city IS NOT NULL",
+                    (ip, int(time.time()) - GEO_MAX_AGE),
+                ).fetchone()
+                if row:
+                    found[ip] = row
+        finally:
+            db.close()
+        return found
+
+    def fetch(self, ips):
+        """Asks ip-api.com about up to GEO_BATCH_SIZE hosts and stores the
+        answers. Does nothing if it's too soon since the last request; the
+        remaining hosts are picked up on a later refresh."""
+        if not ips or time.monotonic() < self._next_request:
+            return
+        self._next_request = time.monotonic() + GEO_ERROR_WAIT  # shortened on success
+        request = urllib.request.Request(
+            GEO_API_URL,
+            data=json.dumps(ips[:GEO_BATCH_SIZE]).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "rtorrent-qt-gui"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=8) as r:
+                answers = json.load(r)
+                remaining = r.headers.get("X-Rl")
+                reset = r.headers.get("X-Ttl")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise RuntimeError("ip-api.com is rate limiting, trying again in a minute")
+            raise
+        wait = GEO_MIN_INTERVAL
+        if remaining == "0":
+            wait = max(wait, int(reset or 60) + 1)
+        self._next_request = time.monotonic() + wait
+
+        # Hosts the service has no answer for are stored blank, so they aren't
+        # asked about again on every refresh.
+        now = int(time.time())
+        rows = [
+            (a["query"], a.get("country") or "", a.get("regionName") or "", a.get("city") or "", now)
+            for a in answers
+        ]
+        db = self._open()
+        try:
+            with db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO hosts (ip, country, province, city, looked_up) "
+                    "VALUES (?, ?, ?, ?, ?)", rows
+                )
+        finally:
+            db.close()
+
+
+GEO = GeoLookup()
 
 
 def human_bytes(n):
@@ -752,9 +876,11 @@ class SetGlobalLimitWorker(QThread):
 
 
 class TrackerPeerWorker(QThread):
-    """Fetches tracker and peer info for a single torrent."""
+    """Fetches tracker and peer info for a single torrent. Emits once with the
+    peer locations already known, and again if new ones were looked up."""
     result_ready = pyqtSignal(list, list)  # trackers, peers
     error = pyqtSignal(str)
+    geo_status = pyqtSignal(str)  # error message, or "" when lookups are working
 
     def __init__(self, rpc, torrent_hash):
         super().__init__()
@@ -765,7 +891,56 @@ class TrackerPeerWorker(QThread):
         try:
             trackers = fetch_trackers(self.rpc, self.torrent_hash)
             peers = fetch_peers(self.rpc, self.torrent_hash)
-            self.result_ready.emit(trackers, peers)
+        except Exception as e:
+            self.error.emit(str(e))
+            return
+        # A location problem must never hide the peer list itself.
+        geo_error = ""
+        ips = [GEO.normalize(p["address"]) for p in peers]
+        wanted = list(dict.fromkeys(ip for ip in ips if ip))
+        known = {}
+        try:
+            known = GEO.known(wanted)
+        except Exception as e:
+            geo_error = str(e)
+        self.result_ready.emit(trackers, self._located(peers, ips, known))
+        unknown = [ip for ip in wanted if ip not in known]
+        if unknown and not geo_error:
+            try:
+                GEO.fetch(unknown)
+                updated = GEO.known(wanted)
+                if updated != known:
+                    self.result_ready.emit(trackers, self._located(peers, ips, updated))
+                    known = updated
+            except Exception as e:
+                geo_error = str(e)
+        # Hosts still missing with no error means we're between requests: say
+        # nothing, so an earlier error stays visible until a lookup succeeds.
+        if geo_error or all(ip in known for ip in wanted):
+            self.geo_status.emit(geo_error)
+
+    @staticmethod
+    def _located(peers, ips, known):
+        located = []
+        for p, ip in zip(peers, ips):
+            country, province, city = known.get(ip, ("", "", ""))
+            located.append(dict(p, country=country, province=province, city=city))
+        return located
+
+
+class FilesWorker(QThread):
+    """Fetches the file list of a single torrent."""
+    result_ready = pyqtSignal(list)
+    error = pyqtSignal(str)
+
+    def __init__(self, rpc, torrent_hash):
+        super().__init__()
+        self.rpc = rpc
+        self.torrent_hash = torrent_hash
+
+    def run(self):
+        try:
+            self.result_ready.emit(fetch_files(self.rpc, self.torrent_hash))
         except Exception as e:
             self.error.emit(str(e))
 
@@ -1139,68 +1314,81 @@ class TorrentFilterProxy(QSortFilterProxyModel):
 # --------------------------------------------------------------------------
 
 TRACKER_COLUMNS = ["URL", "Type", "Enabled", "Seeders", "Leechers"]
-PEER_COLUMNS = ["Address", "City", "Country", "Client", "Down Speed", "Up Speed", "Progress", "Encrypted"]
+PEER_COLUMNS = ["Address", "Country", "Province", "City", "Client", "Down Speed", "Up Speed", "Progress", "Encrypted"]
 
 TRACKER_TYPES = {0: "-", 1: "HTTP", 2: "UDP", 3: "DHT"}
 
 
-class PeerGeoLookupWorker(QThread):
-    """Looks up public peer IPs using the HTTPS ipwho.is service.
+FILE_COLUMNS = ["File", "Size", "Progress", "Priority"]
+FILE_PRIORITIES = {0: "Off (skipped)", 1: "Normal", 2: "High"}
 
-    Results are kept in the dialog's in-memory cache, so an address is only
-    looked up once per dialog session rather than on every refresh.
-    """
-    result_ready = pyqtSignal(dict)
 
-    def __init__(self, addresses):
+class FilesPanel(QWidget):
+    """The Files tab of TrackerPeerDialog."""
+
+    def __init__(self):
         super().__init__()
-        self.addresses = list(addresses)
+        self.title = QLabel()
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.table = QTableWidget(0, len(FILE_COLUMNS))
+        self.table.setHorizontalHeaderLabels(FILE_COLUMNS)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.title)
+        layout.addWidget(self.table)
 
-    def run(self):
-        results = {}
-        for address in self.addresses:
-            if self.isInterruptionRequested():
-                break
-            try:
-                ip = ipaddress.ip_address(address.strip().strip("[]"))
-                if not ip.is_global:
-                    results[address] = {"city": "—", "country": "Private / local IP"}
-                    continue
-                url = "https://ipwho.is/" + quote(str(ip), safe="")
-                request = urllib.request.Request(
-                    url, headers={"User-Agent": "rtorrent-qt-gui/1.0"}
-                )
-                with urllib.request.urlopen(request, timeout=4) as response:
-                    data = json.loads(response.read().decode("utf-8"))
-                if data.get("success"):
-                    results[address] = {
-                        "city": data.get("city") or "Unknown",
-                        "country": data.get("country") or "Unknown",
-                    }
-                else:
-                    results[address] = {"city": "Unknown", "country": "Unknown"}
-            except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError):
-                results[address] = {"city": "Unknown", "country": "Unknown"}
-            except Exception:
-                results[address] = {"city": "Unknown", "country": "Unknown"}
-        self.result_ready.emit(results)
+    def show_message(self, text):
+        self.title.setText(text)
+        self.table.setRowCount(0)
+
+    def show_files(self, files):
+        total = sum(f["size_bytes"] for f in files)
+        count = "1 file" if len(files) == 1 else f"{len(files)} files"
+        self.title.setText(f"{count}, {human_bytes(total)}")
+        self.table.setRowCount(len(files))
+        for row, f in enumerate(files):
+            chunks = f["size_chunks"]
+            progress = f["completed_chunks"] / chunks * 100 if chunks else 100.0
+            values = [
+                f["path"],
+                human_bytes(f["size_bytes"]),
+                f"{progress:.1f}%",
+                FILE_PRIORITIES.get(f["priority"], str(f["priority"])),
+            ]
+            # Edit cells in place so refreshes keep scroll position and selection.
+            for col, text in enumerate(values):
+                item = self.table.item(row, col)
+                if item is None:
+                    item = QTableWidgetItem(text)
+                    self.table.setItem(row, col, item)
+                elif item.text() != text:
+                    item.setText(text)
+                if col == 0:
+                    item.setToolTip(text)
 
 
 class TrackerPeerDialog(QDialog):
-    """Shows trackers and connected peers for one torrent, refreshing itself
-    on a timer for as long as it's open."""
+    """Shows trackers and connected peers for one torrent, with its files in a
+    second tab, refreshing itself on a timer for as long as it's open."""
+
+    GEO_NOTE = "Approximate locations from ip-api.com"
 
     def __init__(self, parent, rpc, torrent_hash, torrent_name, poll_interval):
         super().__init__(parent)
-        self.setWindowTitle(f"Tracker & Peer Info — {torrent_name}")
-        self.resize(720, 480)
+        self.setWindowTitle(f"Trackers, Peers & Files — {torrent_name}")
+        self.resize(1120, 520)
         self.rpc = rpc
         self.torrent_hash = torrent_hash
         self.worker = None
-        self.geo_worker = None
-        self.geo_cache = {}
+        self.files_worker = None
 
-        layout = QVBoxLayout(self)
+        peers_tab = QWidget()
+        layout = QVBoxLayout(peers_tab)
 
         layout.addWidget(QLabel("<b>Trackers</b>"))
         self.tracker_table = QTableWidget(0, len(TRACKER_COLUMNS))
@@ -1213,20 +1401,27 @@ class TrackerPeerDialog(QDialog):
         layout.addWidget(QLabel("<b>Peers</b>"))
         self.peer_table = QTableWidget(0, len(PEER_COLUMNS))
         self.peer_table.setHorizontalHeaderLabels(PEER_COLUMNS)
-        peer_header = self.peer_table.horizontalHeader()
-        # Let the user resize columns by dragging the dividers between headers,
-        # and rearrange their order by dragging the header labels.
-        peer_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        peer_header.setSectionsMovable(True)
-        peer_header.setStretchLastSection(False)
-        peer_header.setMinimumSectionSize(45)
-        self.peer_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.peer_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.peer_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.peer_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         layout.addWidget(self.peer_table, 2)
 
+        self.geo_label = QLabel(self.GEO_NOTE)
+        self.geo_label.setWordWrap(True)
+        layout.addWidget(self.geo_label)
+
         self.status_label = QLabel("")
         layout.addWidget(self.status_label)
+
+        self.files_panel = FilesPanel()
+        self.files_panel.show_message("Loading files...")
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(peers_tab, "Trackers && Peers")
+        self.tabs.addTab(self.files_panel, "Files")
+        self.tabs.currentChanged.connect(self.refresh_files)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.tabs)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
@@ -1237,11 +1432,27 @@ class TrackerPeerDialog(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.timer.start(max(poll_interval, 2) * 1000)
         self.refresh()
+        self.tracker_table.setFocus()  # not the tab bar, which would swallow the Left key
+
+    def refresh_files(self):
+        # Only fetched while the tab is showing; torrents can have thousands.
+        if self.tabs.currentWidget() is not self.files_panel:
+            return
+        if self.files_worker is not None and self.files_worker.isRunning():
+            return
+        self.files_worker = FilesWorker(self.rpc, self.torrent_hash)
+        self.files_worker.result_ready.connect(self.files_panel.show_files)
+        self.files_worker.error.connect(
+            lambda msg: self.files_panel.show_message(f"Could not read files: {msg}")
+        )
+        self.files_worker.start()
 
     def refresh(self):
+        self.refresh_files()
         if self.worker is not None and self.worker.isRunning():
             return
         self.worker = TrackerPeerWorker(self.rpc, self.torrent_hash)
+        self.worker.geo_status.connect(self.on_geo_status)
         self.worker.result_ready.connect(self.on_result)
         self.worker.error.connect(self.on_error)
         self.worker.start()
@@ -1258,46 +1469,23 @@ class TrackerPeerDialog(QDialog):
             self.tracker_table.setItem(row, 4, QTableWidgetItem(str(t["leechers"])))
 
         self.peer_table.setRowCount(len(peers))
-        addresses_to_lookup = set()
         for row, p in enumerate(peers):
-            ip_address = str(p["address"]).strip().strip("[]")
-            address = f"{ip_address}:{p['port']}"
+            address = f"{p['address']}:{p['port']}"
             self.peer_table.setItem(row, 0, QTableWidgetItem(address))
-            geo = self.geo_cache.get(ip_address)
-            city = geo["city"] if geo else "Looking up…"
-            country = geo["country"] if geo else "Looking up…"
-            self.peer_table.setItem(row, 1, QTableWidgetItem(city))
-            self.peer_table.setItem(row, 2, QTableWidgetItem(country))
-            self.peer_table.setItem(row, 3, QTableWidgetItem(p["client"]))
-            self.peer_table.setItem(row, 4, QTableWidgetItem(human_speed(p["down_rate"])))
-            self.peer_table.setItem(row, 5, QTableWidgetItem(human_speed(p["up_rate"])))
-            self.peer_table.setItem(row, 6, QTableWidgetItem(f"{p['completed_percent']}%"))
-            self.peer_table.setItem(row, 7, QTableWidgetItem("Yes" if p["is_encrypted"] else "No"))
-            if not geo:
-                addresses_to_lookup.add(ip_address)
-
-        # GeoIP lookups run in a worker thread and never block the GUI.
-        if addresses_to_lookup and (self.geo_worker is None or not self.geo_worker.isRunning()):
-            self.geo_worker = PeerGeoLookupWorker(sorted(addresses_to_lookup))
-            self.geo_worker.result_ready.connect(self.on_geo_result)
-            self.geo_worker.start()
-
-    def on_geo_result(self, results):
-        self.geo_cache.update(results)
-        for row in range(self.peer_table.rowCount()):
-            item = self.peer_table.item(row, 0)
-            if not item:
-                continue
-            # The address cell contains IP:port. rsplit handles IPv4 and
-            # unbracketed IPv6 addresses without confusing embedded colons.
-            ip_address = item.text().rsplit(":", 1)[0].strip("[]")
-            geo = self.geo_cache.get(ip_address)
-            if geo:
-                self.peer_table.setItem(row, 1, QTableWidgetItem(geo["city"]))
-                self.peer_table.setItem(row, 2, QTableWidgetItem(geo["country"]))
+            self.peer_table.setItem(row, 1, QTableWidgetItem(p["country"] or "-"))
+            self.peer_table.setItem(row, 2, QTableWidgetItem(p["province"] or "-"))
+            self.peer_table.setItem(row, 3, QTableWidgetItem(p["city"] or "-"))
+            self.peer_table.setItem(row, 4, QTableWidgetItem(p["client"]))
+            self.peer_table.setItem(row, 5, QTableWidgetItem(human_speed(p["down_rate"])))
+            self.peer_table.setItem(row, 6, QTableWidgetItem(human_speed(p["up_rate"])))
+            self.peer_table.setItem(row, 7, QTableWidgetItem(f"{p['completed_percent']}%"))
+            self.peer_table.setItem(row, 8, QTableWidgetItem("Yes" if p["is_encrypted"] else "No"))
 
     def on_error(self, msg):
         self.status_label.setText(f"Refresh failed: {msg}")
+
+    def on_geo_status(self, error):
+        self.geo_label.setText(f"Location lookup failed: {error}" if error else self.GEO_NOTE)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Left:
@@ -1305,22 +1493,16 @@ class TrackerPeerDialog(QDialog):
             return
         super().keyPressEvent(event)
 
-    def _stop_workers(self):
-        self.timer.stop()
-        if self.geo_worker is not None and self.geo_worker.isRunning():
-            self.geo_worker.requestInterruption()
-            self.geo_worker.wait(4500)
-
     def closeEvent(self, event):
-        self._stop_workers()
+        self.timer.stop()
         event.accept()
 
     def accept(self):
-        self._stop_workers()
+        self.timer.stop()
         super().accept()
 
     def reject(self):
-        self._stop_workers()
+        self.timer.stop()
         super().reject()
 
 
@@ -2627,7 +2809,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         info_action = None
         if len(hashes) == 1:
-            info_action = menu.addAction("Tracker && Peer Info...")
+            info_action = menu.addAction("Trackers, Peers && Files...")
             menu.addSeparator()
         erase_action = menu.addAction("Remove from list (keep files)")
         delete_action = menu.addAction("Remove and delete files...")
